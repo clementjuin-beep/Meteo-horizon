@@ -1596,20 +1596,42 @@
       if (!e.target.closest('.search-group')) searchResults.classList.remove('open');
     });
 
-    // GPS
+    // GPS + nom du lieu identifié (géocodage inverse)
+    async function reverseGeocode(lat, lon) {
+      // 1) API officielle française (commune + département), sans clé
+      try {
+        const r = await fetch(`https://geo.api.gouv.fr/communes?lat=${lat}&lon=${lon}&fields=nom,departement,region&format=json`);
+        const j = await r.json();
+        if (Array.isArray(j) && j[0]) {
+          return { name: j[0].nom, admin1: j[0].departement ? j[0].departement.nom : (j[0].region ? j[0].region.nom : ''), country: 'France' };
+        }
+      } catch (e) { /* on tente le plan B */ }
+      // 2) Hors de France : service mondial gratuit
+      try {
+        const r = await fetch(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=fr`);
+        const j = await r.json();
+        const name = j.city || j.locality;
+        if (name) return { name, admin1: j.principalSubdivision || '', country: j.countryName || '' };
+      } catch (e) { /* lieu inconnu */ }
+      return null;
+    }
+
     document.getElementById('geo-btn').addEventListener('click', () => {
       if (!navigator.geolocation) return alert('Géolocalisation non supportée.');
+      document.getElementById('city-meta').textContent = 'Localisation en cours...';
       navigator.geolocation.getCurrentPosition(
-        (pos) => {
+        async (pos) => {
+          const lat = pos.coords.latitude, lon = pos.coords.longitude;
+          const place = await reverseGeocode(lat, lon);
           loadWeather({
-            name: 'Ma position',
-            admin1: 'GPS',
-            country: '',
-            lat: pos.coords.latitude,
-            lon: pos.coords.longitude
+            name: place ? `📍 ${place.name}` : 'Ma position',
+            admin1: place ? place.admin1 : 'GPS',
+            country: place ? place.country : '',
+            lat, lon
           });
         },
-        () => alert('Impossible de récupérer votre position GPS.')
+        () => alert('Impossible de récupérer votre position GPS. Vérifiez que la localisation est autorisée pour ce site.'),
+        { enableHighAccuracy: false, timeout: 15000, maximumAge: 60000 }
       );
     });
 
