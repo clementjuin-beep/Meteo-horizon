@@ -22,6 +22,13 @@ WMO = {0: "Ciel dégagé", 1: "Plutôt dégagé", 2: "Partiellement nuageux", 3:
        86: "Averses de neige fortes", 95: "Orage", 96: "Orage et grêle", 99: "Orage et forte grêle"}
 
 
+DIRS = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"]
+
+
+def dir_label(deg):
+    return DIRS[round(deg / 45) % 8]
+
+
 def http_text(url, data=None):
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
     with urllib.request.urlopen(req, timeout=30) as r:
@@ -31,9 +38,10 @@ def http_text(url, data=None):
 def forecast(lat, lon):
     url = (f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
            "&current=temperature_2m"
-           "&hourly=precipitation_probability,precipitation,weather_code,wind_gusts_10m"
+           "&hourly=precipitation_probability,precipitation,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m"
            "&daily=weather_code,temperature_2m_max,temperature_2m_min,uv_index_max,"
-           "precipitation_sum,precipitation_probability_max,wind_gusts_10m_max"
+           "precipitation_sum,precipitation_probability_max,wind_gusts_10m_max,"
+           "wind_speed_10m_max,wind_direction_10m_dominant"
            "&timezone=Europe%2FParis&forecast_days=3")
     return json.loads(http_text(url))
 
@@ -59,10 +67,20 @@ def compute_alerts(slug, name, d):
         out.append((f"{slug}-storm-{day}", "⛈️ Risque d'orage",
                     f"Épisode orageux prévu dans les 12 h à {name}.", 4))
 
-    gust = max(h["wind_gusts_10m"][i:i + 12])
+    g12 = h["wind_gusts_10m"][i:i + 12]
+    gust = max(g12)
+    k = g12.index(gust)
+    peak_h = h["time"][i + k][11:16]
+    peak_dir = dir_label(h["wind_direction_10m"][i + k])
+    w12 = h["wind_speed_10m"][i:i + 12]
     if gust >= 60:
-        out.append((f"{slug}-wind-{day}", "💨 Fortes rafales",
-                    f"Rafales jusqu'à {round(gust)} km/h à {name}.", 4))
+        title = "🌪️ Tempête violente" if gust >= 100 else "🌪️ Tempête" if gust >= 80 else "💨 Fortes rafales"
+        tip = " Mets le mobilier extérieur à l'abri." if gust >= 80 else ""
+        out.append((f"{slug}-wind-{day}", title,
+                    f"Rafales jusqu'à {round(gust)} km/h vers {peak_h} (vent de {peak_dir}) à {name}.{tip}", 4))
+    elif sum(1 for v in w12 if v >= 40) >= 3:
+        out.append((f"{slug}-windsust-{day}", "🌬️ Vent soutenu",
+                    f"Vent moyen jusqu'à {round(max(w12))} km/h pendant plusieurs heures à {name}.", 3))
 
     tmax0, tmin0 = d["daily"]["temperature_2m_max"][0], d["daily"]["temperature_2m_min"][0]
     if tmax0 >= 33:
@@ -83,8 +101,11 @@ def tomorrow_block(name, d):
     tmin, tmax = round(dl["temperature_2m_min"][1]), round(dl["temperature_2m_max"][1])
     rain, pop = dl["precipitation_sum"][1] or 0, dl["precipitation_probability_max"][1] or 0
     gust, uv = round(dl["wind_gusts_10m_max"][1] or 0), dl["uv_index_max"][1] or 0
+    wind, wdir = round(dl["wind_speed_10m_max"][1] or 0), dir_label(dl["wind_direction_10m_dominant"][1] or 0)
+    flag = " ⚠️" if gust >= 60 else ""
     return (f"📍 {name} : {desc}, {tmin}° / {tmax}°\n"
-            f"   Pluie {rain:.1f} mm ({pop} %) · rafales {gust} km/h · UV {uv:.0f}")
+            f"   Pluie {rain:.1f} mm ({pop} %) · UV {uv:.0f}\n"
+            f"   Vent {wdir} {wind} km/h, rafales {gust} km/h{flag}")
 
 
 def already_sent():
@@ -137,4 +158,3 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-    
