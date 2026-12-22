@@ -1,0 +1,21 @@
+name: Garder le robot météo actif
+
+# GitHub désactive les tâches planifiées d'un dépôt public sans activité depuis 60 jours.
+# Ce workflow tourne une fois par mois et réactive « Alertes météo » pour éviter ça.
+on:
+  schedule:
+    - cron: "0 6 1 * *"   # le 1er de chaque mois, 6h UTC
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Réactiver le workflow d'alertes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable meteo-alerts.yml --repo "${{ github.repository }}"
