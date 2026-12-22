@@ -777,6 +777,22 @@
         <div id="best-slot-tomorrow" class="metric-sub" style="font-size:0.9rem;">--</div>
       </div>
 
+      <div class="card" id="radar-card" style="margin-bottom:14px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+          <div class="card-label" style="margin:0;">🌧️ Radar de pluie</div>
+          <button id="radar-toggle" class="btn-secondary">Afficher</button>
+        </div>
+        <div id="radar-body" style="display:none;margin-top:12px;">
+          <div id="radar-map" style="height:320px;border-radius:14px;overflow:hidden;background:#0b1220;"></div>
+          <div style="display:flex;align-items:center;gap:10px;margin-top:10px;">
+            <button id="radar-play" class="btn-secondary" style="min-width:44px;">⏸</button>
+            <input id="radar-slider" type="range" min="0" max="0" value="0" style="flex:1;" />
+            <span id="radar-time" class="tabular" style="min-width:48px;text-align:right;">--:--</span>
+          </div>
+          <div id="radar-note" class="metric-sub">Chargement du radar...</div>
+        </div>
+      </div>
+
       <div class="metrics-grid">
         <!-- Vent -->
         <div class="card metric-card">
@@ -1450,6 +1466,7 @@
       renderHourly(data);
       renderDaily(data);
       renderBestSlots(data);
+      radarOnCityChange(city);
       evaluateAndTriggerWeatherAlerts(city, data);
     }
 
@@ -1556,6 +1573,125 @@
       document.getElementById('best-slot-today').textContent = fmt("Aujourd'hui", bestSlot(data, 0, nowH));
       document.getElementById('best-slot-tomorrow').textContent = fmt('Demain', bestSlot(data, 1, 0));
     }
+
+    // =========================================================
+    // RADAR DE PLUIE (RainViewer + Leaflet, chargés à la demande)
+    // Depuis 2026 le service gratuit ne donne plus que l'observé (~2 h), zoom limité à 7.
+    // =========================================================
+    const radar = { open: false, map: null, marker: null, frames: [], host: '', layer: null,
+                    idx: 0, playing: false, run: 0, fetchedAt: 0 };
+
+    function radarTileUrl(host, path) {
+      return `${host}${path}/256/{z}/{x}/{y}/2/1_1.png`;   // 256 px, palette « Universal Blue », lissé + neige
+    }
+    function radarFramesFrom(json) {
+      const past = (json && json.radar && json.radar.past) || [];
+      return past.slice(-8);                                 // 8 images max (limite de requêtes de l'API)
+    }
+    const radarSleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const radarClock = (t) => new Date(t * 1000).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+
+    function loadLeaflet() {
+      if (window.L) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const css = document.createElement('link');
+        css.rel = 'stylesheet';
+        css.href = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css';
+        document.head.appendChild(css);
+        const js = document.createElement('script');
+        js.src = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js';
+        js.onload = resolve;
+        js.onerror = () => reject(new Error('leaflet'));
+        document.head.appendChild(js);
+      });
+    }
+
+    async function radarFetchFrames() {
+      if (radar.frames.length && Date.now() - radar.fetchedAt < 5 * 60 * 1000) return;
+      const res = await fetch('https://api.rainviewer.com/public/weather-maps.json');
+      const json = await res.json();
+      radar.host = json.host;
+      radar.frames = radarFramesFrom(json);
+      radar.fetchedAt = Date.now();
+      if (!radar.frames.length) throw new Error('no-frames');
+    }
+
+    // Affiche une image radar ; l'ancienne n'est retirée qu'une fois la nouvelle chargée
+    async function radarShow(i) {
+      const f = radar.frames[i];
+      if (!f || !radar.map) return;
+      const layer = L.tileLayer(radarTileUrl(radar.host, f.path), {
+        opacity: 0.75, tileSize: 256, maxNativeZoom: 7, maxZoom: 7, zIndex: 10,
+        attribution: 'Radar © <a href="https://www.rainviewer.com">RainViewer</a>'
+      });
+      const ready = new Promise(r => { layer.once('load', r); setTimeout(r, 5000); });
+      layer.addTo(radar.map);
+      await ready;
+      if (radar.layer) radar.map.removeLayer(radar.layer);
+      radar.layer = layer;
+      radar.idx = i;
+      document.getElementById('radar-slider').value = i;
+      document.getElementById('radar-time').textContent = radarClock(f.time);
+    }
+
+    function radarStop() {
+      radar.playing = false;
+      radar.run++;
+      document.getElementById('radar-play').textContent = '▶';
+    }
+    async function radarPlay() {
+      radar.playing = true;
+      const run = ++radar.run;
+      document.getElementById('radar-play').textContent = '⏸';
+      while (radar.playing && run === radar.run) {
+        const next = (radar.idx + 1) % radar.frames.length;
+        await radarShow(next);
+        await radarSleep(next === radar.frames.length - 1 ? 1600 : 450);
+      }
+    }
+
+    async function radarOpen() {
+      const note = document.getElementById('radar-note');
+      try {
+        await loadLeaflet();
+        await radarFetchFrames();
+      } catch (e) {
+        note.textContent = 'Radar indisponible pour le moment (service RainViewer ou réseau). Réessaie dans un instant.';
+        return;
+      }
+      const c = currentCity;
+      if (!radar.map) {
+        radar.map = L.map('radar-map', { zoomControl: true, attributionControl: true, minZoom: 4, maxZoom: 7 });
+        L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png', {
+          maxZoom: 7, subdomains: 'abcd', attribution: '© OpenStreetMap © CARTO'
+        }).addTo(radar.map);
+        radar.marker = L.circleMarker([c.lat, c.lon], { radius: 7, color: '#ffffff', weight: 2, fillColor: '#38bdf8', fillOpacity: 1 }).addTo(radar.map);
+        document.getElementById('radar-slider').addEventListener('input', (e) => { radarStop(); radarShow(Number(e.target.value)); });
+        document.getElementById('radar-play').addEventListener('click', () => { radar.playing ? radarStop() : radarPlay(); });
+      }
+      radar.map.setView([c.lat, c.lon], 6);
+      radar.marker.setLatLng([c.lat, c.lon]);
+      radar.map.invalidateSize();
+      const slider = document.getElementById('radar-slider');
+      slider.max = radar.frames.length - 1;
+      note.textContent = `Images de ${radarClock(radar.frames[0].time)} à ${radarClock(radar.frames[radar.frames.length - 1].time)} (observé, sans prévision). Si la carte reste vide, réessaie dans une minute.`;
+      await radarShow(radar.frames.length - 1);
+      radarPlay();
+    }
+
+    function radarOnCityChange(city) {
+      if (!radar.open || !radar.map) return;
+      radar.map.setView([city.lat, city.lon], 6);
+      radar.marker.setLatLng([city.lat, city.lon]);
+    }
+
+    document.getElementById('radar-toggle').addEventListener('click', () => {
+      const body = document.getElementById('radar-body');
+      radar.open = !radar.open;
+      body.style.display = radar.open ? 'block' : 'none';
+      document.getElementById('radar-toggle').textContent = radar.open ? 'Masquer' : 'Afficher';
+      if (radar.open) radarOpen(); else radarStop();
+    });
 
     function renderDaily(data) {
       const list = document.getElementById('daily-list');
