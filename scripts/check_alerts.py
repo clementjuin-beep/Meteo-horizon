@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Météo Horizon — alertes + récap de demain pour plusieurs villes, envoyés via ntfy.sh.
 Sans dépendance externe. Dédoublonnage sans état : on relit l'historique du topic ntfy."""
-import json, os, sys, urllib.request
+import json, os, sys, time, datetime, urllib.request
 
 TOPIC = os.environ["NTFY_TOPIC"]
 NTFY = "https://ntfy.sh"
@@ -29,19 +29,28 @@ def dir_label(deg):
     return DIRS[round(deg / 45) % 8]
 
 
-def http_text(url, data=None):
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read().decode("utf-8")
+def http_text(url, data=None, tries=3):
+    """Requête HTTP avec 3 tentatives (pauses de 3 s puis 8 s) pour absorber les pannes brèves."""
+    last = None
+    for n in range(tries):
+        try:
+            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.read().decode("utf-8")
+        except Exception as e:  # noqa: BLE001
+            last = e
+            if n < tries - 1:
+                time.sleep((3, 8)[n])
+    raise last
 
 
 def forecast(lat, lon):
     url = (f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
            "&current=temperature_2m"
-           "&hourly=precipitation_probability,precipitation,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m"
+           "&hourly=temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m"
            "&daily=weather_code,temperature_2m_max,temperature_2m_min,uv_index_max,"
            "precipitation_sum,precipitation_probability_max,wind_gusts_10m_max,"
-           "wind_speed_10m_max,wind_direction_10m_dominant"
+           "wind_speed_10m_max,wind_direction_10m_dominant,sunrise,sunset"
            "&timezone=Europe%2FParis&forecast_days=3")
     return json.loads(http_text(url))
 
@@ -95,17 +104,122 @@ def compute_alerts(slug, name, d):
     return out
 
 
+def rain_windows(d, day_idx=1, h_from=6, h_to=23):
+    """Plages horaires de pluie pour un jour donné, ex. ['8h-11h', '17h-18h']."""
+    h = d["hourly"]
+    base = day_idx * 24
+    wet = []
+    for hr in range(h_from, h_to):
+        mm = h["precipitation"][base + hr] or 0
+        if mm >= 0.2:
+            wet.append(hr)
+    if not wet:
+        return []
+    groups, start, prev = [], wet[0], wet[0]
+    for hr in wet[1:]:
+        if hr - prev <= 2:          # une heure sèche isolée ne coupe pas l'épisode
+            prev = hr
+            continue
+        groups.append((start, prev))
+        start = prev = hr
+    groups.append((start, prev))
+    return [f"{a}h-{b + 1}h" if b > a else f"vers {a}h" for a, b in groups[:3]]
+
+
+def advice(d, day_idx=1):
+    """Une phrase d'action, par ordre de priorité."""
+    dl, h = d["daily"], d["hourly"]
+    codes = h["weather_code"][day_idx * 24:(day_idx + 1) * 24]
+    rain = dl["precipitation_sum"][day_idx] or 0
+    gust = dl["wind_gusts_10m_max"][day_idx] or 0
+    tmin, tmax = dl["temperature_2m_min"][day_idx], dl["temperature_2m_max"][day_idx]
+    uv = dl["uv_index_max"][day_idx] or 0
+    if any(c in (95, 96, 99) for c in codes):
+        return "Orage possible : évite les sorties en extérieur et le vélo."
+    if gust >= 80:
+        return "Vent violent : rentre le mobilier extérieur, prudence sur la route."
+    if tmin <= 0:
+        return "Gel : prévois de quoi dégivrer, route glissante possible."
+    if rain >= 5:
+        return "Prends un parapluie (ou un imperméable)."
+    if rain >= 0.5:
+        return "Quelques averses : prévois une veste de pluie."
+    if gust >= 60:
+        return "Rafales fortes : prudence à vélo et sur la route."
+    if tmax >= 30:
+        return "Forte chaleur : hydrate-toi et évite les efforts aux heures chaudes."
+    if tmax <= 5:
+        return "Journée froide : couvre-toi bien."
+    if uv >= 6:
+        return "UV élevés : crème solaire recommandée."
+    return "Rien de particulier, belle journée en vue."
+
+
+STRICT = dict(precip=0.1, pop=30, wind=25, gust=40, tmin=5, tmax=28)
+RELAXED = dict(precip=0.3, pop=50, wind=35, gust=55, tmin=0, tmax=33)
+
+
+def best_slot(d, day_idx=1, from_hour=0):
+    """Meilleure plage (≥ 2 h, de jour) pour sortir : sec, peu de vent, température correcte.
+    Retourne (start, end, texte, parfait) ou None."""
+    h, dl = d["hourly"], d["daily"]
+    base = day_idx * 24
+    sr_h, sr_m = int(dl["sunrise"][day_idx][11:13]), int(dl["sunrise"][day_idx][14:16])
+    lo = max(7, sr_h + (1 if sr_m else 0), from_hour)   # on commence à l'heure pleine suivant le lever
+    hi = min(21, int(dl["sunset"][day_idx][11:13]))
+    for perfect, c in ((True, STRICT), (False, RELAXED)):
+        runs, cur = [], []
+        for hr in range(lo, hi):
+            i = base + hr
+            ok = ((h["precipitation"][i] or 0) <= c["precip"]
+                  and (h["precipitation_probability"][i] or 0) <= c["pop"]
+                  and (h["wind_speed_10m"][i] or 0) <= c["wind"]
+                  and (h["wind_gusts_10m"][i] or 0) <= c["gust"]
+                  and c["tmin"] <= h["temperature_2m"][i] <= c["tmax"])
+            if ok:
+                cur.append(hr)
+            else:
+                if cur:
+                    runs.append(cur)
+                cur = []
+        if cur:
+            runs.append(cur)
+        runs = [r for r in runs if len(r) >= 2]
+        if runs:
+            def avg(key, r):
+                return sum((h[key][base + x] or 0) for x in r) / len(r)
+            r = max(runs, key=lambda r: (len(r), -avg("precipitation_probability", r)))
+            rain = sum((h["precipitation"][base + x] or 0) for x in r)
+            wind = avg("wind_speed_10m", r)
+            txt = (("sec" if rain < 0.2 else "quelques gouttes possibles") + f", {round(avg('temperature_2m', r))}°, "
+                   + ("vent faible" if wind < 15 else "vent modéré"))
+            return r[0], r[-1] + 1, txt, perfect
+    return None
+
+
+def slot_line(d, day_idx=1, from_hour=0):
+    b = best_slot(d, day_idx, from_hour)
+    if not b:
+        return "🕑 Pas de créneau vraiment agréable"
+    a, e, txt, perfect = b
+    return f"{'⭐ Meilleur créneau' if perfect else '🕑 Créneau le moins mauvais'} : {a}h-{e}h ({txt})"
+
+
 def tomorrow_block(name, d):
     dl = d["daily"]
     desc = WMO.get(dl["weather_code"][1], "Temps variable")
     tmin, tmax = round(dl["temperature_2m_min"][1]), round(dl["temperature_2m_max"][1])
-    rain, pop = dl["precipitation_sum"][1] or 0, dl["precipitation_probability_max"][1] or 0
+    rain = dl["precipitation_sum"][1] or 0
     gust, uv = round(dl["wind_gusts_10m_max"][1] or 0), dl["uv_index_max"][1] or 0
     wind, wdir = round(dl["wind_speed_10m_max"][1] or 0), dir_label(dl["wind_direction_10m_dominant"][1] or 0)
+    wins = rain_windows(d)
+    rain_line = f"🌧️ Pluie {' puis '.join(wins)} ({rain:.1f} mm)" if wins and rain >= 0.2 else "☂️ Pas de pluie"
     flag = " ⚠️" if gust >= 60 else ""
     return (f"📍 {name} : {desc}, {tmin}° / {tmax}°\n"
-            f"   Pluie {rain:.1f} mm ({pop} %) · UV {uv:.0f}\n"
-            f"   Vent {wdir} {wind} km/h, rafales {gust} km/h{flag}")
+            f"   {rain_line}\n"
+            f"   💨 {wdir} {wind} km/h, rafales {gust} km/h{flag} · UV {uv:.0f}\n"
+            f"   {slot_line(d)}\n"
+            f"   👉 {advice(d)}")
 
 
 def already_sent():
@@ -131,11 +245,27 @@ def publish(title, message, key, priority):
     print("envoyée:", key)
 
 
+def notify_failure(msg):
+    """Prévient sur ntfy (au plus une fois toutes les 6 h) quand le robot est en erreur."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    key = f"robot-error-{now:%Y-%m-%d}-{now.hour // 6}"
+    try:
+        if key in already_sent():
+            return
+        publish("⚠️ Robot météo en erreur", f"{msg[:300]}\nVérifie l'onglet Actions du dépôt GitHub.", key, 3)
+    except Exception as e:  # noqa: BLE001
+        print("Notification d'erreur impossible:", e)
+
+
 def main():
     sent = already_sent()
-    data = {}
+    data, errors = {}, []
     for slug, name, lat, lon in CITIES:
-        data[slug] = forecast(lat, lon)
+        try:
+            data[slug] = forecast(lat, lon)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{name} : {e}")
+            continue
         alerts = compute_alerts(slug, name, data[slug])
         if not alerts:
             print(f"{name} : aucune alerte active.")
@@ -145,16 +275,25 @@ def main():
             else:
                 publish(f"{title} ({name})", body, key, prio)
 
-    # Récap de demain (toutes les villes dans une seule notification), une fois par soir
-    first = data[CITIES[0][0]]
-    if SUMMARY_HOUR <= int(first["current"]["time"][11:13]) < 23:
-        key = f"tomorrow-{first['daily']['time'][1]}"
-        if key in sent:
-            print("récap déjà envoyé:", key)
-        else:
-            body = "\n".join(tomorrow_block(name, data[slug]) for slug, name, _, _ in CITIES)
-            publish("📅 Météo de demain", body, key, 3)
+    # Récap de demain (toutes les villes disponibles dans une seule notification), une fois par soir
+    if data:
+        first = next(iter(data.values()))
+        if SUMMARY_HOUR <= int(first["current"]["time"][11:13]) < 23:
+            key = f"tomorrow-{first['daily']['time'][1]}"
+            if key in sent:
+                print("récap déjà envoyé:", key)
+            else:
+                body = "\n\n".join(tomorrow_block(name, data[slug]) for slug, name, _, _ in CITIES if slug in data)
+                publish("📅 Météo de demain", body, key, 3)
+
+    if errors:
+        raise RuntimeError(" | ".join(errors))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        main()
+    except Exception as e:  # noqa: BLE001
+        print("ERREUR:", e)
+        notify_failure(str(e))
+        sys.exit(1)
