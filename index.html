@@ -453,6 +453,11 @@
     .hour-time { font-size: 0.8rem; color: var(--text-secondary); font-weight: 500; }
     .hour-pop { font-size: 0.72rem; color: #7dd3fc; font-weight: 600; min-height: 14px; }
     .hour-temp { font-size: 0.98rem; font-weight: 600; }
+    .hour-wind { font-size: 0.7rem; color: var(--text-secondary); font-weight: 500; line-height: 1.25; }
+    .hour-wind.strong { color: #fbbf24; font-weight: 700; }
+    .hour-wind.storm { color: #f87171; font-weight: 700; }
+    .wind-arrow { display: inline-block; transition: transform .3s; }
+    .wind-peak { font-size: 0.74rem; color: var(--text-secondary); margin-top: 4px; }
 
     .chart-wrap {
       display: none;
@@ -773,6 +778,7 @@
           <div>
             <div id="wind-val" class="metric-val tabular">-- km/h</div>
             <div id="wind-sub" class="metric-sub">Direction -- • Rafales --</div>
+            <div id="wind-peak" class="wind-peak"></div>
           </div>
         </div>
 
@@ -894,7 +900,7 @@
           <label class="switch"><input type="checkbox" data-rule="storm" checked /><span class="slider"></span></label>
         </div>
         <div class="rule-row">
-          <span>💨 Fortes rafales (&ge; 60 km/h)</span>
+          <span>💨 Vent : rafales &ge; 60 km/h, tempête &ge; 80, vent soutenu &ge; 40</span>
           <label class="switch"><input type="checkbox" data-rule="wind" checked /><span class="slider"></span></label>
         </div>
         <div class="rule-row">
@@ -1087,6 +1093,18 @@
       return { label: 'Variable', mode: 'cloudy', icon: '⛅' };
     }
 
+    function beaufort(kmh) {
+      const lim = [1, 6, 12, 20, 29, 39, 50, 62, 75, 89, 103, 118];
+      const lbl = ['Calme', 'Très légère brise', 'Légère brise', 'Petite brise', 'Jolie brise', 'Bonne brise',
+        'Vent frais', 'Grand frais', 'Coup de vent', 'Fort coup de vent', 'Tempête', 'Violente tempête', 'Ouragan'];
+      let i = lim.findIndex(l => kmh < l);
+      if (i < 0) i = 12;
+      return { n: i, label: lbl[i] };
+    }
+    function windArrow(deg) {
+      // flèche orientée dans le sens où souffle le vent (la direction donnée est d'où il vient)
+      return `<span class="wind-arrow" style="transform:rotate(${Math.round(deg + 180)}deg)">↑</span>`;
+    }
     function windDirectionLabel(deg) {
       const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'];
       return dirs[Math.round(deg / 45) % 8];
@@ -1274,14 +1292,28 @@
         });
       }
 
-      // Règle 4 : Fortes rafales (>= 60 km/h)
-      const maxGust12 = Math.max(...data.hourly.wind_gusts_10m.slice(startIdx, startIdx + 12));
+      // Règle 4 : Vent — paliers de rafales + vent soutenu
+      const gust12 = data.hourly.wind_gusts_10m.slice(startIdx, startIdx + 12);
+      const maxGust12 = Math.max(...gust12);
+      const gustAt = data.hourly.time[startIdx + gust12.indexOf(maxGust12)].slice(11, 16);
+      const wind12 = data.hourly.wind_speed_10m.slice(startIdx, startIdx + 12);
+      const maxWind12 = Math.max(...wind12);
+      const windDirAtPeak = windDirectionLabel(data.hourly.wind_direction_10m[startIdx + gust12.indexOf(maxGust12)]);
       if (alertRules.wind && maxGust12 >= 60) {
+        const lvl = maxGust12 >= 100 ? '🌪️ Tempête violente' : maxGust12 >= 80 ? '🌪️ Tempête' : '💨 Fortes rafales de vent';
         alerts.push({
           id: 'wind',
           severity: 'danger',
-          title: '💨 Fortes rafales de vent',
-          body: `Rafales attendues jusqu'à ${Math.round(maxGust12)} km/h sur ${city.name}.`
+          title: lvl,
+          body: `Rafales jusqu'à ${Math.round(maxGust12)} km/h vers ${gustAt} (vent de ${windDirAtPeak}) sur ${city.name}.` +
+            (maxGust12 >= 80 ? ' Évitez les déplacements inutiles et mettez le mobilier extérieur à l\'abri.' : '')
+        });
+      } else if (alertRules.wind && wind12.filter(v => v >= 40).length >= 3) {
+        alerts.push({
+          id: 'windsustained',
+          severity: 'warn',
+          title: '🌬️ Vent soutenu',
+          body: `Vent moyen jusqu'à ${Math.round(maxWind12)} km/h (${beaufort(maxWind12).label}) pendant plusieurs heures sur ${city.name}.`
         });
       }
 
@@ -1364,8 +1396,8 @@
 
       const url = `https://api.open-meteo.com/v1/forecast?latitude=${city.lat}&longitude=${city.lon}` +
         `&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m,dew_point_2m` +
-        `&hourly=temperature_2m,precipitation_probability,precipitation,weather_code,wind_gusts_10m` +
-        `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,precipitation_probability_max` +
+        `&hourly=temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
+        `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant` +
         `&timezone=auto&forecast_days=7`;
 
       const res = await fetch(url);
@@ -1393,9 +1425,20 @@
           : `Temps globalement sec prévu sur la journée, rafales jusqu'à ${maxGust} km/h.`);
 
       // Bento 6 indicateurs
-      document.getElementById('wind-val').textContent = `${Math.round(cur.wind_speed_10m)} km/h`;
+      document.getElementById('wind-val').innerHTML =
+        `${windArrow(cur.wind_direction_10m)} ${Math.round(cur.wind_speed_10m)} km/h`;
+      const bft = beaufort(cur.wind_speed_10m);
       document.getElementById('wind-sub').textContent =
-        `Dir. ${windDirectionLabel(cur.wind_direction_10m)} • Rafales ${Math.round(cur.wind_gusts_10m)} km/h`;
+        `${windDirectionLabel(cur.wind_direction_10m)} • Rafales ${Math.round(cur.wind_gusts_10m)} km/h • ${bft.label} (${bft.n} Bft)`;
+      // Pic de rafales sur les 24 prochaines heures
+      {
+        const nh = data.current.time.slice(0, 13);
+        let k = data.hourly.time.findIndex(t => t >= nh); if (k < 0) k = 0;
+        const g = data.hourly.wind_gusts_10m.slice(k, k + 24);
+        const gm = Math.max(...g), gi = g.indexOf(gm);
+        document.getElementById('wind-peak').textContent =
+          `Pic 24 h : ${Math.round(gm)} km/h vers ${data.hourly.time[k + gi].slice(11, 16)}`;
+      }
 
       const uvToday = data.daily.uv_index_max[0] || 0;
       document.getElementById('uv-val').textContent = uvToday.toFixed(1);
@@ -1433,6 +1476,9 @@
       const sliceTemps = data.hourly.temperature_2m.slice(idx, idx + 24);
       const slicePops = data.hourly.precipitation_probability.slice(idx, idx + 24);
       const sliceCodes = data.hourly.weather_code.slice(idx, idx + 24);
+      const sliceWind = data.hourly.wind_speed_10m.slice(idx, idx + 24);
+      const sliceWdir = data.hourly.wind_direction_10m.slice(idx, idx + 24);
+      const sliceGust = data.hourly.wind_gusts_10m.slice(idx, idx + 24);
 
       strip.innerHTML = sliceTimes.map((t, i) => {
         const w = describeWmo(sliceCodes[i], 1);
@@ -1443,6 +1489,7 @@
             <div style="font-size:1.45rem;">${w.icon}</div>
             <div class="hour-pop tabular">${pop >= 20 ? pop + '%' : ''}</div>
             <div class="hour-temp tabular">${Math.round(sliceTemps[i])}°</div>
+            <div class="hour-wind tabular ${sliceGust[i] >= 80 ? 'storm' : sliceGust[i] >= 50 ? 'strong' : ''}">${windArrow(sliceWdir[i])} ${Math.round(sliceWind[i])}<br>r. ${Math.round(sliceGust[i])}</div>
           </div>
         `;
       }).join('');
@@ -1518,6 +1565,7 @@
             <div class="day-details">
               <div class="period-box"><strong>Matin (08h)</strong>${tMorn !== undefined ? Math.round(tMorn) + '°C' : '--'}</div>
               <div class="period-box"><strong>Après-midi (14h)</strong>${tAft !== undefined ? Math.round(tAft) + '°C' : '--'}</div>
+              <div class="period-box"><strong>Vent</strong>${windArrow(d.wind_direction_10m_dominant[i])} ${windDirectionLabel(d.wind_direction_10m_dominant[i])} • moy. max ${Math.round(d.wind_speed_10m_max[i])} km/h • rafales ${Math.round(d.wind_gusts_10m_max[i])} km/h (${beaufort(d.wind_speed_10m_max[i]).label})</div>
               <div class="period-box"><strong>Soirée (20h)</strong>${tEve !== undefined ? Math.round(tEve) + '°C' : '--'} • Cumul ${d.precipitation_sum[i].toFixed(1)} mm</div>
             </div>
           </div>
