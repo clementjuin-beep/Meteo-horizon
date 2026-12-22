@@ -771,6 +771,12 @@
         </div>
       </div>
 
+      <div class="card" id="best-slot-card" style="margin-bottom:14px;">
+        <div class="card-label">⭐ Meilleur créneau pour sortir</div>
+        <div id="best-slot-today" class="metric-sub" style="font-size:0.9rem;color:var(--text-primary);">--</div>
+        <div id="best-slot-tomorrow" class="metric-sub" style="font-size:0.9rem;">--</div>
+      </div>
+
       <div class="metrics-grid">
         <!-- Vent -->
         <div class="card metric-card">
@@ -1443,6 +1449,7 @@
 
       renderHourly(data);
       renderDaily(data);
+      renderBestSlots(data);
       evaluateAndTriggerWeatherAlerts(city, data);
     }
 
@@ -1502,6 +1509,52 @@
           }
         }
       });
+    }
+
+    // Meilleur créneau : sec, peu de vent, température correcte, de jour (≥ 2 h)
+    function bestSlot(data, dayIdx, fromHour) {
+      const h = data.hourly, base = dayIdx * 24, dl = data.daily;
+      const srH = parseInt(dl.sunrise[dayIdx].slice(11, 13), 10), srM = parseInt(dl.sunrise[dayIdx].slice(14, 16), 10);
+      const lo = Math.max(7, srH + (srM ? 1 : 0), fromHour || 0);
+      const hi = Math.min(21, parseInt(dl.sunset[dayIdx].slice(11, 13), 10));
+      if (lo >= hi) return { over: true };
+      const levels = [
+        { perfect: true,  c: { precip: 0.1, pop: 30, wind: 25, gust: 40, tmin: 5, tmax: 28 } },
+        { perfect: false, c: { precip: 0.3, pop: 50, wind: 35, gust: 55, tmin: 0, tmax: 33 } }
+      ];
+      for (const { perfect, c } of levels) {
+        const runs = []; let cur = [];
+        for (let hr = lo; hr < hi; hr++) {
+          const i = base + hr;
+          const ok = (h.precipitation[i] || 0) <= c.precip && (h.precipitation_probability[i] || 0) <= c.pop &&
+                     (h.wind_speed_10m[i] || 0) <= c.wind && (h.wind_gusts_10m[i] || 0) <= c.gust &&
+                     h.temperature_2m[i] >= c.tmin && h.temperature_2m[i] <= c.tmax;
+          if (ok) cur.push(hr); else { if (cur.length) runs.push(cur); cur = []; }
+        }
+        if (cur.length) runs.push(cur);
+        const good = runs.filter(r => r.length >= 2);
+        if (good.length) {
+          const avg = (key, r) => r.reduce((a, x) => a + (h[key][base + x] || 0), 0) / r.length;
+          good.sort((a, b) => (b.length - a.length) || (avg('precipitation_probability', a) - avg('precipitation_probability', b)));
+          const r = good[0];
+          const rain = r.reduce((a, x) => a + (h.precipitation[base + x] || 0), 0);
+          const txt = `${rain < 0.2 ? 'sec' : 'quelques gouttes possibles'}, ${Math.round(avg('temperature_2m', r))}°, ` +
+                      (avg('wind_speed_10m', r) < 15 ? 'vent faible' : 'vent modéré');
+          return { perfect, start: r[0], end: r[r.length - 1] + 1, txt };
+        }
+      }
+      return null;
+    }
+
+    function renderBestSlots(data) {
+      const fmt = (label, b) => {
+        if (!b) return `${label} : pas de créneau vraiment agréable`;
+        if (b.over) return `${label} : journée terminée`;
+        return `${label} : ${b.perfect ? '⭐' : '🕑'} ${b.start}h-${b.end}h (${b.txt})${b.perfect ? '' : ' — le moins mauvais'}`;
+      };
+      const nowH = parseInt(data.current.time.slice(11, 13), 10);
+      document.getElementById('best-slot-today').textContent = fmt("Aujourd'hui", bestSlot(data, 0, nowH));
+      document.getElementById('best-slot-tomorrow').textContent = fmt('Demain', bestSlot(data, 1, 0));
     }
 
     function renderDaily(data) {
