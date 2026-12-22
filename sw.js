@@ -1,7 +1,12 @@
-const CACHE_NAME = 'meteo-horizon-v2';
+const CACHE_NAME = 'meteo-horizon-v3';
 const ASSETS_TO_CACHE = [
   './',
-  './index.html'
+  './index.html',
+  './manifest.json',
+  './icon-192.png',
+  './icon-512.png',
+  './icon-maskable-512.png',
+  './apple-touch-icon.png'
 ];
 
 self.addEventListener('install', (event) => {
@@ -18,6 +23,26 @@ self.addEventListener('activate', (event) => {
     )
   );
   self.clients.claim();
+});
+
+// Réseau d'abord, cache en secours (l'appli s'ouvre même hors-ligne).
+// Seules les ressources du site sont gérées : les appels météo (autres domaines) passent directement.
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  if (new URL(req.url).origin !== self.location.origin) return;
+
+  event.respondWith(
+    fetch(req)
+      .then((res) => {
+        if (res && res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(req).then((hit) => hit || caches.match('./index.html')))
+  );
 });
 
 // Réception d'une notification Push en arrière-plan
@@ -43,6 +68,7 @@ self.addEventListener('push', (event) => {
       body: payload.body,
       tag: payload.tag,
       renotify: true,
+      icon: './icon-192.png',
       data: { url: payload.url || './' }
     })
   );

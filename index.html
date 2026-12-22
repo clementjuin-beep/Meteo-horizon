@@ -9,8 +9,8 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Météo Horizon" />
   <link id="app-favicon" rel="icon" type="image/svg+xml" href="" />
-  <link id="apple-touch-icon" rel="apple-touch-icon" href="" />
-  <link id="app-manifest" rel="manifest" href="" />
+  <link id="apple-touch-icon" rel="apple-touch-icon" href="apple-touch-icon.png" />
+  <link id="app-manifest" rel="manifest" href="manifest.json" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
@@ -996,31 +996,11 @@
       const svgDataUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(buildHorizonLogoSVG(128));
       document.getElementById('app-favicon').href = svgDataUrl;
 
-      const [png180, png192, png512] = await Promise.all([
-        renderLogoToPngDataUrl(180),
-        renderLogoToPngDataUrl(192),
-        renderLogoToPngDataUrl(512)
-      ]);
+      const png512 = await renderLogoToPngDataUrl(512);
       cachedIcon512Url = png512;
-      document.getElementById('apple-touch-icon').href = png180;
       const previewImg = document.getElementById('icon-preview-img');
       if (previewImg) previewImg.src = png512;
 
-      const manifest = {
-        name: 'Météo Horizon',
-        short_name: 'Météo Horizon',
-        description: 'Prévisions météo haute précision et alertes intelligentes',
-        start_url: './',
-        display: 'standalone',
-        background_color: '#0f172a',
-        theme_color: '#0f172a',
-        icons: [
-          { src: png192, sizes: '192x192', type: 'image/png' },
-          { src: png512, sizes: '512x512', type: 'image/png' }
-        ]
-      };
-      const manifestBlob = new Blob([JSON.stringify(manifest)], { type: 'application/manifest+json' });
-      document.getElementById('app-manifest').href = URL.createObjectURL(manifestBlob);
     }
 
     // =========================================================
