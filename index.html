@@ -777,19 +777,22 @@
         <div id="best-slot-tomorrow" class="metric-sub" style="font-size:0.9rem;">--</div>
       </div>
 
-      <div class="card" id="radar-card" style="margin-bottom:14px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
-          <div class="card-label" style="margin:0;">🌧️ Radar de pluie</div>
-          <button id="radar-toggle" class="btn-secondary">Afficher</button>
+      <div class="card" id="nowcast-card" style="margin-bottom:14px;">
+        <div class="card-label">🌧️ Pluie dans les prochaines heures</div>
+        <div id="nowcast-headline" style="font-size:1rem;font-weight:600;margin-bottom:10px;">--</div>
+        <div id="nowcast-bars" style="display:flex;align-items:flex-end;gap:3px;height:56px;"></div>
+        <div style="display:flex;justify-content:space-between;font-size:0.7rem;color:var(--text-secondary);margin-top:4px;">
+          <span>Maintenant</span><span>+1 h</span><span>+2 h</span><span>+3 h</span>
         </div>
-        <div id="radar-body" style="display:none;margin-top:12px;">
-          <div id="radar-map" style="height:320px;border-radius:14px;overflow:hidden;background:#0b1220;"></div>
-          <div style="display:flex;align-items:center;gap:10px;margin-top:10px;">
-            <button id="radar-play" class="btn-secondary" style="min-width:44px;">⏸</button>
-            <input id="radar-slider" type="range" min="0" max="0" value="0" style="flex:1;" />
-            <span id="radar-time" class="tabular" style="min-width:48px;text-align:right;">--:--</span>
-          </div>
-          <div id="radar-note" class="metric-sub">Chargement du radar...</div>
+        <div id="nowcast-note" class="metric-sub" style="margin-top:6px;">Prévision au quart d'heure (modèle AROME, Météo-France), pas une mesure.</div>
+        <div style="display:flex;gap:10px;align-items:center;margin-top:12px;">
+          <button id="windy-toggle" class="btn-secondary">🗺️ Carte prévisionnelle</button>
+          <a id="windy-link" class="metric-sub" href="#" target="_blank" rel="noopener" style="text-decoration:underline;">Ouvrir sur Windy</a>
+        </div>
+        <div id="windy-body" style="display:none;margin-top:12px;">
+          <iframe id="windy-frame" title="Carte de pluie prévisionnelle" loading="lazy"
+                  style="width:100%;height:360px;border:0;border-radius:14px;background:#0b1220;"></iframe>
+          <div class="metric-sub" style="margin-top:6px;">Carte Windy (modèle ECMWF) : utilise la barre de temps en bas pour avancer dans les heures à venir.</div>
         </div>
       </div>
 
@@ -1400,7 +1403,7 @@
         `&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m,dew_point_2m` +
         `&hourly=temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
         `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant` +
-        `&timezone=auto&forecast_days=7`;
+        `&minutely_15=precipitation&timezone=auto&forecast_days=7`;
 
       const res = await fetch(url);
       const data = await res.json();
@@ -1466,7 +1469,8 @@
       renderHourly(data);
       renderDaily(data);
       renderBestSlots(data);
-      radarOnCityChange(city);
+      renderNowcast(data);
+      updateWindy(city);
       evaluateAndTriggerWeatherAlerts(city, data);
     }
 
@@ -1575,122 +1579,80 @@
     }
 
     // =========================================================
-    // RADAR DE PLUIE (RainViewer + Leaflet, chargés à la demande)
-    // Depuis 2026 le service gratuit ne donne plus que l'observé (~2 h), zoom limité à 7.
+    // PLUIE À VENIR : prévision au quart d'heure (Open-Meteo / AROME) + carte Windy
     // =========================================================
-    const radar = { open: false, map: null, marker: null, frames: [], host: '', layer: null,
-                    idx: 0, playing: false, run: 0, fetchedAt: 0 };
-
-    function radarTileUrl(host, path) {
-      return `${host}${path}/256/{z}/{x}/{y}/2/1_1.png`;   // 256 px, palette « Universal Blue », lissé + neige
-    }
-    function radarFramesFrom(json) {
-      const past = (json && json.radar && json.radar.past) || [];
-      return past.slice(-8);                                 // 8 images max (limite de requêtes de l'API)
-    }
-    const radarSleep = (ms) => new Promise(r => setTimeout(r, ms));
-    const radarClock = (t) => new Date(t * 1000).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
-
-    function loadLeaflet() {
-      if (window.L) return Promise.resolve();
-      return new Promise((resolve, reject) => {
-        const css = document.createElement('link');
-        css.rel = 'stylesheet';
-        css.href = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css';
-        document.head.appendChild(css);
-        const js = document.createElement('script');
-        js.src = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js';
-        js.onload = resolve;
-        js.onerror = () => reject(new Error('leaflet'));
-        document.head.appendChild(js);
-      });
-    }
-
-    async function radarFetchFrames() {
-      if (radar.frames.length && Date.now() - radar.fetchedAt < 5 * 60 * 1000) return;
-      const res = await fetch('https://api.rainviewer.com/public/weather-maps.json');
-      const json = await res.json();
-      radar.host = json.host;
-      radar.frames = radarFramesFrom(json);
-      radar.fetchedAt = Date.now();
-      if (!radar.frames.length) throw new Error('no-frames');
-    }
-
-    // Affiche une image radar ; l'ancienne n'est retirée qu'une fois la nouvelle chargée
-    async function radarShow(i) {
-      const f = radar.frames[i];
-      if (!f || !radar.map) return;
-      const layer = L.tileLayer(radarTileUrl(radar.host, f.path), {
-        opacity: 0.75, tileSize: 256, maxNativeZoom: 7, maxZoom: 7, zIndex: 10,
-        attribution: 'Radar © <a href="https://www.rainviewer.com">RainViewer</a>'
-      });
-      const ready = new Promise(r => { layer.once('load', r); setTimeout(r, 5000); });
-      layer.addTo(radar.map);
-      await ready;
-      if (radar.layer) radar.map.removeLayer(radar.layer);
-      radar.layer = layer;
-      radar.idx = i;
-      document.getElementById('radar-slider').value = i;
-      document.getElementById('radar-time').textContent = radarClock(f.time);
-    }
-
-    function radarStop() {
-      radar.playing = false;
-      radar.run++;
-      document.getElementById('radar-play').textContent = '▶';
-    }
-    async function radarPlay() {
-      radar.playing = true;
-      const run = ++radar.run;
-      document.getElementById('radar-play').textContent = '⏸';
-      while (radar.playing && run === radar.run) {
-        const next = (radar.idx + 1) % radar.frames.length;
-        await radarShow(next);
-        await radarSleep(next === radar.frames.length - 1 ? 1600 : 450);
+    // Fonction pure : calcule le message et les 12 barres (3 h) à partir de minutely_15
+    function computeNowcast(minutely, nowTime) {
+      const times = (minutely && minutely.time) || [];
+      const vals = (minutely && minutely.precipitation) || [];
+      const i0 = times.findIndex(t => t >= nowTime);
+      if (i0 < 0) return null;
+      const steps = [];
+      for (let k = 0; k < 12; k++) {
+        const v = vals[i0 + k];
+        if (v === null || v === undefined) break;
+        steps.push({ time: times[i0 + k].slice(11, 16), mm: v });
       }
+      if (steps.length < 4) return null;
+      const WET = 0.1;                                    // mm par quart d'heure
+      const wet = steps.map(x => x.mm >= WET);
+      const maxMm = Math.max(...steps.map(x => x.mm));
+      const intensity = maxMm >= 1.5 ? 'forte' : maxMm >= 0.5 ? 'modérée' : 'faible';
+      const horizon = steps.length >= 12 ? 'les 3 prochaines heures' : `les ${steps.length * 15} prochaines minutes`;
+      let headline, tone;
+      if (!wet.some(Boolean)) {
+        headline = `☀️ Pas de pluie prévue dans ${horizon}`; tone = 'ok';
+      } else if (wet[0]) {
+        let end = wet.findIndex((w, k) => k > 0 && !w && !wet.slice(k, k + 2).some(Boolean));   // une éclaircie d'un quart d'heure ne compte pas
+        headline = end < 0 ? `🌧️ Il pleut (${intensity}), et ça continue pendant ${horizon}`
+                           : `🌧️ Il pleut (${intensity}) — fin prévue vers ${steps[end].time}`;
+        tone = 'wet';
+      } else {
+        const start = wet.findIndex(Boolean);
+        let last = start;
+        while (last + 1 < wet.length && (wet[last + 1] || wet[last + 2])) last++;
+        while (!wet[last]) last--;
+        const minutes = start * 15;
+        const dur = (last - start + 1) * 15;
+        const durTxt = dur >= 60 ? `${Math.floor(dur / 60)} h${dur % 60 ? String(dur % 60).padStart(2, '0') : ''}` : `${dur} min`;
+        headline = `🌦️ Pluie ${intensity} dans ~${minutes} min (vers ${steps[start].time}), environ ${durTxt}`;
+        tone = 'soon';
+      }
+      return { headline, tone, steps };
     }
 
-    async function radarOpen() {
-      const note = document.getElementById('radar-note');
-      try {
-        await loadLeaflet();
-        await radarFetchFrames();
-      } catch (e) {
-        note.textContent = 'Radar indisponible pour le moment (service RainViewer ou réseau). Réessaie dans un instant.';
+    function renderNowcast(data) {
+      const head = document.getElementById('nowcast-headline');
+      const bars = document.getElementById('nowcast-bars');
+      const r = computeNowcast(data.minutely_15, data.current.time);
+      if (!r) {
+        head.textContent = 'Prévision au quart d\'heure indisponible pour ce lieu';
+        bars.innerHTML = '';
         return;
       }
-      const c = currentCity;
-      if (!radar.map) {
-        radar.map = L.map('radar-map', { zoomControl: true, attributionControl: true, minZoom: 4, maxZoom: 7 });
-        L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png', {
-          maxZoom: 7, subdomains: 'abcd', attribution: '© OpenStreetMap © CARTO'
-        }).addTo(radar.map);
-        radar.marker = L.circleMarker([c.lat, c.lon], { radius: 7, color: '#ffffff', weight: 2, fillColor: '#38bdf8', fillOpacity: 1 }).addTo(radar.map);
-        document.getElementById('radar-slider').addEventListener('input', (e) => { radarStop(); radarShow(Number(e.target.value)); });
-        document.getElementById('radar-play').addEventListener('click', () => { radar.playing ? radarStop() : radarPlay(); });
-      }
-      radar.map.setView([c.lat, c.lon], 6);
-      radar.marker.setLatLng([c.lat, c.lon]);
-      radar.map.invalidateSize();
-      const slider = document.getElementById('radar-slider');
-      slider.max = radar.frames.length - 1;
-      note.textContent = `Images de ${radarClock(radar.frames[0].time)} à ${radarClock(radar.frames[radar.frames.length - 1].time)} (observé, sans prévision). Si la carte reste vide, réessaie dans une minute.`;
-      await radarShow(radar.frames.length - 1);
-      radarPlay();
+      head.textContent = r.headline;
+      bars.innerHTML = r.steps.map(x => {
+        const h = x.mm <= 0 ? 3 : Math.max(8, Math.min(100, Math.round(x.mm / 2 * 100)));
+        const col = x.mm >= 1.5 ? '#3b82f6' : x.mm >= 0.5 ? '#60a5fa' : x.mm >= 0.1 ? '#93c5fd' : 'rgba(255,255,255,0.18)';
+        return `<div title="${x.time} : ${x.mm.toFixed(1)} mm" style="flex:1;height:${h}%;background:${col};border-radius:3px;"></div>`;
+      }).join('');
     }
 
-    function radarOnCityChange(city) {
-      if (!radar.open || !radar.map) return;
-      radar.map.setView([city.lat, city.lon], 6);
-      radar.marker.setLatLng([city.lat, city.lon]);
+    function windyUrl(lat, lon) {
+      return `https://embed.windy.com/embed2.html?lat=${lat}&lon=${lon}&detailLat=${lat}&detailLon=${lon}` +
+        `&width=650&height=360&zoom=7&level=surface&overlay=rain&product=ecmwf&menu=&message=true&marker=true` +
+        `&calendar=now&pressure=&type=map&location=coordinates&detail=&metricWind=km%2Fh&metricTemp=%C2%B0C&radarRange=-1`;
     }
-
-    document.getElementById('radar-toggle').addEventListener('click', () => {
-      const body = document.getElementById('radar-body');
-      radar.open = !radar.open;
-      body.style.display = radar.open ? 'block' : 'none';
-      document.getElementById('radar-toggle').textContent = radar.open ? 'Masquer' : 'Afficher';
-      if (radar.open) radarOpen(); else radarStop();
+    let windyOpen = false;
+    function updateWindy(city) {
+      document.getElementById('windy-link').href = `https://www.windy.com/${city.lat}/${city.lon}?rain,${city.lat},${city.lon},7`;
+      if (windyOpen) document.getElementById('windy-frame').src = windyUrl(city.lat, city.lon);
+    }
+    document.getElementById('windy-toggle').addEventListener('click', () => {
+      windyOpen = !windyOpen;
+      document.getElementById('windy-body').style.display = windyOpen ? 'block' : 'none';
+      document.getElementById('windy-toggle').textContent = windyOpen ? 'Masquer la carte' : '🗺️ Carte prévisionnelle';
+      if (windyOpen) document.getElementById('windy-frame').src = windyUrl(currentCity.lat, currentCity.lon);
     });
 
     function renderDaily(data) {
