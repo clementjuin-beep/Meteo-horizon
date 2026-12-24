@@ -461,10 +461,11 @@
 
     .chart-wrap {
       display: none;
-      height: 195px;
       width: 100%;
     }
     .chart-wrap.active { display: block; }
+    .chart-box { height: 195px; position: relative; }
+    .chart-modes { margin-bottom: 10px; }
 
     /* 7-Day Forecast */
     .daily-list { display: flex; flex-direction: column; gap: 6px; }
@@ -861,12 +862,17 @@
         <div class="card-label" style="margin-bottom:0;">Évolution sur 24 heures</div>
         <div class="seg-control">
           <button id="btn-view-strip" class="seg-btn active">Frise horaire</button>
-          <button id="btn-view-chart" class="seg-btn">Courbe thermique</button>
+          <button id="btn-view-chart" class="seg-btn">Courbes</button>
         </div>
       </div>
       <div id="hourly-strip" class="hourly-strip"></div>
       <div id="hourly-chart-wrap" class="chart-wrap">
-        <canvas id="hourly-chart"></canvas>
+        <div class="seg-control chart-modes" id="chart-modes">
+          <button class="seg-btn active" data-chart="temp">Température</button>
+          <button class="seg-btn" data-chart="wind">Vent</button>
+          <button class="seg-btn" data-chart="rain">Pluie</button>
+        </div>
+        <div class="chart-box"><canvas id="hourly-chart"></canvas></div>
       </div>
     </section>
 
@@ -1502,35 +1508,74 @@
         `;
       }).join('');
 
-      // Chart.js
+      // Graphique (température / vent / pluie)
+      hourlySeries = {
+        labels: sliceTimes.map((t, i) => (i === 0 ? 'Maint.' : t.slice(11, 16))),
+        temps: sliceTemps, wind: sliceWind, gust: sliceGust,
+        precip: data.hourly.precipitation.slice(idx, idx + 24),
+        pops: slicePops
+      };
+      drawHourlyChart();
+    }
+
+    let hourlySeries = null;
+    let chartMode = 'temp';
+
+    function drawHourlyChart() {
+      if (!hourlySeries) return;
+      const { labels, temps, wind, gust, precip, pops } = hourlySeries;
+      const tick = 'rgba(255,255,255,0.75)', grid = 'rgba(255,255,255,0.06)';
+      const axis = (extra = {}) => ({ ticks: { color: tick }, grid: { color: grid }, ...extra });
+      let type = 'line', datasets, scales;
+
+      if (chartMode === 'wind') {
+        datasets = [
+          { label: 'Vent moyen (km/h)', data: wind, borderColor: '#38bdf8', backgroundColor: 'rgba(56,189,248,0.15)',
+            fill: true, tension: 0.4, pointRadius: 2 },
+          { label: 'Rafales (km/h)', data: gust, borderColor: '#fbbf24', borderDash: [6, 4], fill: false, tension: 0.4, pointRadius: 2 }
+        ];
+        if (Math.max(...gust) >= 40) {
+          datasets.push({ label: 'Seuil d\'alerte (60)', data: labels.map(() => 60), borderColor: 'rgba(248,113,113,0.8)',
+            borderDash: [2, 4], borderWidth: 1.5, pointRadius: 0, fill: false });
+        }
+        scales = { x: axis(), y: axis({ beginAtZero: true, suggestedMax: 50 }) };
+      } else if (chartMode === 'rain') {
+        type = 'bar';
+        datasets = [
+          { type: 'bar', label: 'Pluie (mm)', data: precip, backgroundColor: '#60a5fa', borderRadius: 3, yAxisID: 'y', order: 2 },
+          { type: 'line', label: 'Probabilité (%)', data: pops, borderColor: '#f9a8d4', tension: 0.4, pointRadius: 2, fill: false, yAxisID: 'y1', order: 1 }
+        ];
+        scales = {
+          x: axis(),
+          y: axis({ beginAtZero: true, suggestedMax: 2, position: 'left' }),
+          y1: { position: 'right', min: 0, max: 100, ticks: { color: tick, callback: v => v + '%' }, grid: { drawOnChartArea: false } }
+        };
+      } else {
+        datasets = [{ label: 'Température (°C)', data: temps, borderColor: '#38bdf8', backgroundColor: 'rgba(56,189,248,0.18)',
+          fill: true, tension: 0.4, pointRadius: 3, pointBackgroundColor: '#fff' }];
+        scales = { x: axis(), y: axis({ ticks: { color: tick, callback: v => v + '°' } }) };
+      }
+
       const ctxChart = document.getElementById('hourly-chart').getContext('2d');
       if (hourlyChartInstance) hourlyChartInstance.destroy();
       hourlyChartInstance = new Chart(ctxChart, {
-        type: 'line',
-        data: {
-          labels: sliceTimes.map((t, i) => (i === 0 ? 'Maint.' : t.slice(11, 16))),
-          datasets: [{
-            label: 'Température (°C)',
-            data: sliceTemps,
-            borderColor: '#38bdf8',
-            backgroundColor: 'rgba(56, 189, 248, 0.18)',
-            fill: true,
-            tension: 0.4,
-            pointRadius: 3,
-            pointBackgroundColor: '#fff'
-          }]
-        },
+        type, data: { labels, datasets },
         options: {
-          responsive: true,
-          maintainAspectRatio: false,
-          plugins: { legend: { display: false } },
-          scales: {
-            x: { ticks: { color: 'rgba(255,255,255,0.75)' }, grid: { color: 'rgba(255,255,255,0.06)' } },
-            y: { ticks: { color: 'rgba(255,255,255,0.75)', callback: v => v + '°' }, grid: { color: 'rgba(255,255,255,0.06)' } }
-          }
+          responsive: true, maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          plugins: { legend: { display: chartMode !== 'temp', labels: { color: tick, boxWidth: 14, font: { size: 11 } } } },
+          scales
         }
       });
     }
+
+    document.getElementById('chart-modes').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-chart]');
+      if (!btn) return;
+      chartMode = btn.dataset.chart;
+      document.querySelectorAll('#chart-modes .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+      drawHourlyChart();
+    });
 
     // Meilleur créneau : sec, peu de vent, température correcte, de jour (≥ 2 h)
     function bestSlot(data, dayIdx, fromHour) {

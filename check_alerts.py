@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Météo Horizon — alertes + récap de demain pour plusieurs villes, envoyés via ntfy.sh.
 Sans dépendance externe. Dédoublonnage sans état : on relit l'historique du topic ntfy."""
-import json, os, sys, urllib.request
+import json, os, sys, time, datetime, urllib.request
 
 TOPIC = os.environ["NTFY_TOPIC"]
 NTFY = "https://ntfy.sh"
@@ -29,21 +29,69 @@ def dir_label(deg):
     return DIRS[round(deg / 45) % 8]
 
 
-def http_text(url, data=None):
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read().decode("utf-8")
+def http_text(url, data=None, tries=3):
+    """Requête HTTP avec 3 tentatives (pauses de 3 s puis 8 s) pour absorber les pannes brèves."""
+    last = None
+    for n in range(tries):
+        try:
+            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.read().decode("utf-8")
+        except Exception as e:  # noqa: BLE001
+            last = e
+            if n < tries - 1:
+                time.sleep((3, 8)[n])
+    raise last
 
 
 def forecast(lat, lon):
     url = (f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
            "&current=temperature_2m"
-           "&hourly=precipitation_probability,precipitation,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m"
+           "&hourly=temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m"
+           "&minutely_15=precipitation"
            "&daily=weather_code,temperature_2m_max,temperature_2m_min,uv_index_max,"
            "precipitation_sum,precipitation_probability_max,wind_gusts_10m_max,"
-           "wind_speed_10m_max,wind_direction_10m_dominant"
+           "wind_speed_10m_max,wind_direction_10m_dominant,sunrise,sunset"
            "&timezone=Europe%2FParis&forecast_days=3")
     return json.loads(http_text(url))
+
+
+def fmt_dur(minutes, open_end=False):
+    txt = f"{minutes // 60} h{minutes % 60:02d}" if minutes >= 60 and minutes % 60 else (f"{minutes // 60} h" if minutes >= 60 else f"{minutes} min")
+    return ("au moins " if open_end else "environ ") + txt
+
+
+def rain_soon(m, now):
+    """Pluie qui DÉMARRE dans l'heure (modèle AROME au quart d'heure). None si rien à signaler,
+    ou s'il pleut déjà (inutile de prévenir). Retourne minutes, heure, durée, intensité."""
+    times, vals = m.get("time") or [], m.get("precipitation") or []
+    i0 = next((k for k, t in enumerate(times) if t >= now), None)
+    if i0 is None:
+        return None
+    steps = []
+    for v in vals[i0:i0 + 8]:                     # 2 h à venir
+        if v is None:
+            break
+        steps.append(v)
+    if len(steps) < 4:
+        return None
+    wet = [v >= 0.1 for v in steps]
+    if wet[0] or not any(wet):
+        return None
+    start = wet.index(True)
+    if start > 4:                                 # au-delà d'1 h : trop tôt pour alerter
+        return None
+    last = start
+    while last + 1 < len(wet) and (wet[last + 1] or (last + 2 < len(wet) and wet[last + 2])):
+        last += 1
+    while not wet[last]:
+        last -= 1
+    if sum(steps[start:last + 1]) < 0.3:          # simple bruine négligeable
+        return None
+    mx = max(steps[start:last + 1])
+    return {"minutes": start * 15, "at": times[i0 + start][11:16], "dur": (last - start + 1) * 15,
+            "open_end": last == len(steps) - 1,
+            "intensity": "forte" if mx >= 1.5 else "modérée" if mx >= 0.5 else "faible"}
 
 
 def compute_alerts(slug, name, d):
@@ -53,10 +101,17 @@ def compute_alerts(slug, name, d):
     day, hour = now[:10], int(now[11:13])
     out = []
 
-    rain, pop = h["precipitation"][i] or 0, h["precipitation_probability"][i] or 0
-    if rain >= 0.3 or pop >= 70:
-        out.append((f"{slug}-rain1h-{day}-{hour // 3}", "🌧️ Pluie attendue dans l'heure",
-                    f"{rain:.1f} mm, prob. {pop} % à {name}.", 3))
+    ev = rain_soon(d["minutely_15"], now) if d.get("minutely_15") else None
+    if d.get("minutely_15"):
+        if ev:
+            out.append((f"{slug}-rain-{day}-{int(ev['at'][:2]) // 3}", "🌧️ Pluie imminente",
+                        f"Pluie {ev['intensity']} dans ~{ev['minutes']} min (vers {ev['at']}), "
+                        f"{fmt_dur(ev['dur'], ev['open_end'])} à {name}.", 3))
+    else:                                         # repli hors zone AROME : prévision horaire
+        rain, pop = h["precipitation"][i] or 0, h["precipitation_probability"][i] or 0
+        if rain >= 0.3 or pop >= 70:
+            out.append((f"{slug}-rain1h-{day}-{hour // 3}", "🌧️ Pluie attendue dans l'heure",
+                        f"{rain:.1f} mm, prob. {pop} % à {name}.", 3))
 
     tmin1 = d["daily"]["temperature_2m_min"][1]
     if tmin1 is not None and tmin1 <= 0:
@@ -146,6 +201,56 @@ def advice(d, day_idx=1):
     return "Rien de particulier, belle journée en vue."
 
 
+STRICT = dict(precip=0.1, pop=30, wind=25, gust=40, tmin=5, tmax=28)
+RELAXED = dict(precip=0.3, pop=50, wind=35, gust=55, tmin=0, tmax=33)
+
+
+def best_slot(d, day_idx=1, from_hour=0):
+    """Meilleure plage (≥ 2 h, de jour) pour sortir : sec, peu de vent, température correcte.
+    Retourne (start, end, texte, parfait) ou None."""
+    h, dl = d["hourly"], d["daily"]
+    base = day_idx * 24
+    sr_h, sr_m = int(dl["sunrise"][day_idx][11:13]), int(dl["sunrise"][day_idx][14:16])
+    lo = max(7, sr_h + (1 if sr_m else 0), from_hour)   # on commence à l'heure pleine suivant le lever
+    hi = min(21, int(dl["sunset"][day_idx][11:13]))
+    for perfect, c in ((True, STRICT), (False, RELAXED)):
+        runs, cur = [], []
+        for hr in range(lo, hi):
+            i = base + hr
+            ok = ((h["precipitation"][i] or 0) <= c["precip"]
+                  and (h["precipitation_probability"][i] or 0) <= c["pop"]
+                  and (h["wind_speed_10m"][i] or 0) <= c["wind"]
+                  and (h["wind_gusts_10m"][i] or 0) <= c["gust"]
+                  and c["tmin"] <= h["temperature_2m"][i] <= c["tmax"])
+            if ok:
+                cur.append(hr)
+            else:
+                if cur:
+                    runs.append(cur)
+                cur = []
+        if cur:
+            runs.append(cur)
+        runs = [r for r in runs if len(r) >= 2]
+        if runs:
+            def avg(key, r):
+                return sum((h[key][base + x] or 0) for x in r) / len(r)
+            r = max(runs, key=lambda r: (len(r), -avg("precipitation_probability", r)))
+            rain = sum((h["precipitation"][base + x] or 0) for x in r)
+            wind = avg("wind_speed_10m", r)
+            txt = (("sec" if rain < 0.2 else "quelques gouttes possibles") + f", {round(avg('temperature_2m', r))}°, "
+                   + ("vent faible" if wind < 15 else "vent modéré"))
+            return r[0], r[-1] + 1, txt, perfect
+    return None
+
+
+def slot_line(d, day_idx=1, from_hour=0):
+    b = best_slot(d, day_idx, from_hour)
+    if not b:
+        return "🕑 Pas de créneau vraiment agréable"
+    a, e, txt, perfect = b
+    return f"{'⭐ Meilleur créneau' if perfect else '🕑 Créneau le moins mauvais'} : {a}h-{e}h ({txt})"
+
+
 def tomorrow_block(name, d):
     dl = d["daily"]
     desc = WMO.get(dl["weather_code"][1], "Temps variable")
@@ -159,6 +264,7 @@ def tomorrow_block(name, d):
     return (f"📍 {name} : {desc}, {tmin}° / {tmax}°\n"
             f"   {rain_line}\n"
             f"   💨 {wdir} {wind} km/h, rafales {gust} km/h{flag} · UV {uv:.0f}\n"
+            f"   {slot_line(d)}\n"
             f"   👉 {advice(d)}")
 
 
@@ -185,11 +291,27 @@ def publish(title, message, key, priority):
     print("envoyée:", key)
 
 
+def notify_failure(msg):
+    """Prévient sur ntfy (au plus une fois toutes les 6 h) quand le robot est en erreur."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    key = f"robot-error-{now:%Y-%m-%d}-{now.hour // 6}"
+    try:
+        if key in already_sent():
+            return
+        publish("⚠️ Robot météo en erreur", f"{msg[:300]}\nVérifie l'onglet Actions du dépôt GitHub.", key, 3)
+    except Exception as e:  # noqa: BLE001
+        print("Notification d'erreur impossible:", e)
+
+
 def main():
     sent = already_sent()
-    data = {}
+    data, errors = {}, []
     for slug, name, lat, lon in CITIES:
-        data[slug] = forecast(lat, lon)
+        try:
+            data[slug] = forecast(lat, lon)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{name} : {e}")
+            continue
         alerts = compute_alerts(slug, name, data[slug])
         if not alerts:
             print(f"{name} : aucune alerte active.")
@@ -199,16 +321,25 @@ def main():
             else:
                 publish(f"{title} ({name})", body, key, prio)
 
-    # Récap de demain (toutes les villes dans une seule notification), une fois par soir
-    first = data[CITIES[0][0]]
-    if SUMMARY_HOUR <= int(first["current"]["time"][11:13]) < 23:
-        key = f"tomorrow-{first['daily']['time'][1]}"
-        if key in sent:
-            print("récap déjà envoyé:", key)
-        else:
-            body = "\n\n".join(tomorrow_block(name, data[slug]) for slug, name, _, _ in CITIES)
-            publish("📅 Météo de demain", body, key, 3)
+    # Récap de demain (toutes les villes disponibles dans une seule notification), une fois par soir
+    if data:
+        first = next(iter(data.values()))
+        if SUMMARY_HOUR <= int(first["current"]["time"][11:13]) < 23:
+            key = f"tomorrow-{first['daily']['time'][1]}"
+            if key in sent:
+                print("récap déjà envoyé:", key)
+            else:
+                body = "\n\n".join(tomorrow_block(name, data[slug]) for slug, name, _, _ in CITIES if slug in data)
+                publish("📅 Météo de demain", body, key, 3)
+
+    if errors:
+        raise RuntimeError(" | ".join(errors))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        main()
+    except Exception as e:  # noqa: BLE001
+        print("ERREUR:", e)
+        notify_failure(str(e))
+        sys.exit(1)
